@@ -43,8 +43,9 @@ composes:
 
 ## Arguments
 
-`$ARGUMENTS` may begin with an optional **leading** `--file <path>` token that selects which workflow file to
-run; the rest is the work description.
+`$ARGUMENTS` (or, in Antigravity, the trailing arguments after `/workflow-start` in the user message or brief) may
+begin with an optional **leading** `--file <path>` token that selects which workflow file to run; the rest is the
+work description.
 
 **Parse `$ARGUMENTS` before Step 0:**
 
@@ -65,14 +66,15 @@ invoked skills** — never the raw `$ARGUMENTS` (which may still carry the `--fi
 
 ## Step 0 — Load the project pipeline
 
-**Action:** Use the Read tool to read `WORKFLOW_FILE` (the path resolved from Arguments; default
-`docs/WORKFLOW.md`, relative to the current project root) **in full**, NOW, before anything else.
+**Action:** Use your file-read tool (`Read` in Claude Code; `view_file` / `read_file` in Antigravity) to read
+`WORKFLOW_FILE` (the path resolved from Arguments; default `docs/WORKFLOW.md`, relative to the current project
+root) **in full**, NOW, before anything else.
 
 - **If it exists:** hold it in context. It defines every phase, gate, artifact path, and convention for THIS
   project's pipeline. The phase prose is the human/sub-agent reference; each phase's **Orchestrator directives**
   subsection is authoritative for control flow. You need the whole file in context to execute correctly.
 - **If it is missing:** STOP. Tell the user plainly that this project has no pipeline definition
-  (`WORKFLOW_FILE` not found — report the resolved path). Use `AskUserQuestion` to offer: **(a)** scaffold a
+  (`WORKFLOW_FILE` not found — report the resolved path). Use `AskUserQuestion` (`ask_question` in Antigravity) to offer: **(a)** scaffold a
   starter workflow file at `WORKFLOW_FILE` from the embedded skeleton below for them to customize, or **(b)** abort. **NEVER**
   fall back to another project's phases or invent a pipeline — a missing definition means there is no pipeline
   to run.
@@ -93,8 +95,9 @@ WHILE current is not null:
   b. PRE — run current.Pre steps yourself (the orchestrator runs these, not a sub-skill): e.g. install a tool,
      probe credentials, "drop out of auto mode first." Order-sensitive: these happen BEFORE Invoke.
   c. INVOKE — call current.Invoke skill(s), in the order listed, with WORK (the stripped work description) /
-     accumulated context. If Invoke is `none`, perform the orchestrator action the phase's prose describes
-     (e.g. present an inline brief, ask an AskUserQuestion).
+     accumulated context (in Antigravity, load a named skill's instructions via `lookup_skill` and follow them).
+     If Invoke is `none`, perform the orchestrator action the phase's prose describes (e.g. present an inline
+     brief, ask via `AskUserQuestion` / `ask_question`).
   d. SUPPRESS — immediately on the skill's return, apply current.Suppress: ignore the skill's own
      next-step / terminal-state instruction and do exactly what Suppress says. (Binding rule #1 is the floor
      when no Suppress is declared.)
@@ -223,7 +226,7 @@ nothing about the completed run.
   what diverged and offering to fold it in — e.g. *"Heads up: this run skipped Phase 3 (Review)
   and added an ad-hoc hotfix step. Want to adjust `WORKFLOW_FILE` to match how you actually work?
   (reply to do it, or ignore this)."* The run just ends; ignoring it does nothing.
-- **Escalation trigger present → dismissible `AskUserQuestion`.** Triggered when the log contains
+- **Escalation trigger present → dismissible `AskUserQuestion` (`ask_question` in Antigravity).** Triggered when the log contains
   a **Repeated** deviation (same kind or same phase), a **major-severity** deviation, or a
   **voiced-frustration** flag. Present a soft prompt with explicit choices: **Update inline** /
   **Use `/workflow-capture`** / **No thanks**. "No thanks" is always present (one-step dismiss).
@@ -250,7 +253,7 @@ available; this only sets the default recommendation.
   routes in the diff shown for confirmation. On confirmation, commit to the **target project's**
   repo — stage only `WORKFLOW_FILE` (never `git add -A`, so unrelated working-tree changes are not
   swept in); if the tree carries unrelated uncommitted changes that prevent a clean single-file
-  commit, write the file without committing and tell the user. No Claude co-author; a non-git
+  commit, write the file without committing and tell the user. No AI/Claude co-author; a non-git
   project → write without committing and say so. This commit is unrelated to this plugin's own
   versioning.
 - **Use `/workflow-capture`.** Point the user to run `/workflow-capture`; since `WORKFLOW_FILE`

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <!-- 1:1 square icon with >10% transparent padding, high contrast on light and dark themes -->
+  <rect x="28" y="28" width="200" height="200" rx="44" fill="#1E293B" stroke="#64748B" stroke-width="6"/>
+  <!-- Pipeline phases & routing spine -->
+  <path d="M84 86H140C155.464 86 168 98.536 168 114C168 129.464 155.464 142 140 142H116C100.536 142 88 154.536 88 170H154" stroke="#60A5FA" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Phase 1 node -->
+  <circle cx="84" cy="86" r="16" fill="#38BDF8" stroke="#0F172A" stroke-width="4"/>
+  <!-- Gate diamond node -->
+  <rect x="128" y="128" width="28" height="28" rx="6" transform="rotate(45 142 128)" fill="#F59E0B" stroke="#0F172A" stroke-width="4"/>
+  <!-- Completion check node -->
+  <circle cx="170" cy="170" r="20" fill="#34D399" stroke="#0F172A" stroke-width="4"/>
+  <path d="M161 170L167 176L179 164" stroke="#0F172A" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
