@@ -1,0 +1,33 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "workflow-orchestrator",
+  "displayName": "Workflow Orchestrator",
+  "version": "2.5.0",
+  "description": "Project-agnostic pipeline engine for docs/WORKFLOW.md with binding consent gates, session capture, HR context watch, and a background agents side panel.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Run /workflow-start to execute docs/WORKFLOW.md or scaffold a starter pipeline",
+    "Arm the HR context watch at 50% for this repository",
+    "Open the Agents and HR side panel and show active background agents"
+  ],
+  "skills": [
+    "./antigravity/skills"
+  ],
+  "author": {
+    "name": "Chris Hughes",
+    "url": "https://github.com/chrisghughes-alt"
+  },
+  "homepage": "https://github.com/chrisghughes-alt/workflow-orchestrator",
+  "repository": "https://github.com/chrisghughes-alt/workflow-orchestrator",
+  "license": "MIT",
+  "keywords": [
+    "workflow",
+    "orchestration",
+    "pipeline",
+    "automation",
+    "command",
+    "agents",
+    "sidebar",
+    "context"
+  ]
+}

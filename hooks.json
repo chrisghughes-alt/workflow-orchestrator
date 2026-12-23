@@ -1,0 +1,50 @@
+{
+  "workflow-orchestrator": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./antigravity/hooks.mjs",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./antigravity/hooks.mjs",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "invoke_subagent|send_message|manage_subagents|swarm",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./antigravity/hooks.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "invoke_subagent|send_message|manage_subagents|swarm|write_to_file|write_file|edit_file|replace_file_content|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./antigravity/hooks.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./antigravity/hooks.mjs",
+        "timeout": 10
+      }
+    ]
+  }
+}

@@ -3,6 +3,29 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [2.5.0] — 2026-12-22
+
+### Added
+- Native **Google Antigravity** compatibility alongside Claude Code in the same repository:
+  - `.antigravity-plugin/plugin.json` manifest, `assets/logo.svg`, `mcp_config.json`, and root `hooks.json`
+    (leaving `.claude-plugin/` and `hooks/hooks.json` + `hooks/register.tsx` intact for Claude Code).
+  - Antigravity slash-command skills under `antigravity/skills/`: `/workflow-capture`, `/hr-watch`,
+    `/hr-handoff`, `/hr-off`, `/hr-resume`, and `/agent-sidebar` (loaded only by Antigravity so Claude
+    Code never sees duplicate commands).
+  - Zero-dependency Node.js stdio MCP server (`antigravity/mcp-server.mjs`) exposing `agents`,
+    `hr_watch`, `hr_off`, `hr_handoff`, and `hr_status`, paired with an interactive **Agents & HR** MCP
+    App side panel (`antigravity/ui/agents-pane.html`) for the Antigravity App.
+  - Antigravity lifecycle hook runner (`antigravity/hooks.mjs`) tracking `invoke_subagent`,
+    `send_message`, `manage_subagents`, and `swarm` activity, nudging for an HR hand-off at the
+    configured context threshold via `Stop`, and automatically injecting the `[HR] Successor start…`
+    resume prompt on `SessionStart` when a new conversation opens in the same workspace.
+  - `examples/Antigravity-Agent-Fleet-WORKFLOW.md` fleet template and `tests/antigravity.test.mjs`
+    automated test suite.
+
+### Changed
+- `skills/workflow-start/SKILL.md` notes Antigravity's tool equivalents (`view_file` / `read_file`,
+  `ask_question`, `lookup_skill`) alongside Claude Code's (`Read`, `AskUserQuestion`).
+
 ## [2.4.0] — 2026-11-12
 
 ### Changed

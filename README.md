@@ -1,19 +1,62 @@
 # workflow-orchestrator
 
-A Claude Code plugin for running complicated workflows in long-running Claude Code sessions.
+A plugin for **Claude Code** and **Google Antigravity** for running complicated workflows in
+long-running agent sessions.
 
 It has three parts. Use any one alone, or all together:
 
-- **Workflows.** You write down your process once, as phases in `docs/WORKFLOW.md`. Claude then follows
-  it phase by phase and stops wherever you said it needs your approval.
-- **The Agents pane.** A side pane that lists every background agent and what it is doing. It needs no
-  setup.
-- **The context watch** ("HR"). When a long session's context fills up, it has Claude write a hand-off
-  file, so a fresh context can carry on from it.
+- **Workflows.** You write down your process once, as phases in `docs/WORKFLOW.md`. The agent then
+  follows it phase by phase and stops wherever you said it needs your approval.
+- **The Agents pane.** A side pane that lists every background agent and what it is doing (a TUI/App
+  dock pane in Claude Code; an interactive **Agents & HR** MCP App side panel in the Antigravity App,
+  complementing Antigravity's built-in Subagents panel).
+- **The context watch** ("HR"). When a long session's context fills up, it has the agent write a
+  hand-off file, so a fresh context can carry on from it automatically.
 
 ---
 
 ## Install
+
+### Google Antigravity
+
+Clone this repository and install it into your Antigravity profile with the `agy` CLI (works across the
+Antigravity App, Antigravity CLI, and IDE extensions):
+
+```bash
+git clone https://github.com/chrisghughes-alt/workflow-orchestrator.git
+agy plugin install ./workflow-orchestrator
+agy plugin list
+```
+
+Or load it for a single repository by copying or cloning into `.agents/plugins/workflow-orchestrator`
+at your project root.
+
+<details>
+<summary>Have an Antigravity agent install and verify it</summary>
+
+```text
+Install and verify the workflow-orchestrator Antigravity plugin. Follow these steps in order.
+
+1. Clone https://github.com/chrisghughes-alt/workflow-orchestrator (if not already present) and run:
+   agy plugin install </path/to/workflow-orchestrator>
+2. Run: agy plugin list --json and confirm "workflow-orchestrator" is installed and enabled.
+3. In a fresh turn or session, call the workflow-orchestrator MCP tool `agents` and expect a JSON array
+   (in the Antigravity App, confirm the "Agents & HR" side panel opens).
+4. Confirm `/workflow-start`, `/workflow-capture`, `/hr-watch`, `/hr-handoff`, `/hr-resume`, `/hr-off`,
+   and `/agent-sidebar` are available as skills.
+5. Report the result of each check to the user.
+
+Only if this repository will run fleet workflows, also do the following:
+
+6. Copy examples/Antigravity-Agent-Fleet-WORKFLOW.md from the plugin to docs/<name>-WORKFLOW.md in this
+   repository. Fill every <slot: ...> placeholder with this repository's own details; ask the user for
+   any you cannot find.
+7. Add .runs/ to this repository's .gitignore.
+```
+
+</details>
+
+### Claude Code
 
 ```text
 /plugin marketplace add chrisghughes-alt/workflow-orchestrator
@@ -26,12 +69,8 @@ On Claude Code 2.1.275 or later, one line does both:
 /plugin install workflow-orchestrator --marketplace chrisghughes-alt/workflow-orchestrator
 ```
 
-### Have an agent install it
-
-Paste this block into Claude Code, or into another agent, to have it install and check the plugin.
-
 <details>
-<summary>Show the block to paste</summary>
+<summary>Have a Claude Code agent install and verify it</summary>
 
 ```text
 Install and verify the workflow-orchestrator Claude Code plugin. Follow these steps in order.
@@ -72,11 +111,12 @@ Do not:
 | Command | Type it when |
 |---|---|
 | `/workflow-capture` | You have just finished a piece of work you would want to repeat. It turns the session into a workflow file. |
-| `/workflow-start <what you want done>` | You want Claude to do a piece of work by following your workflow file. |
+| `/workflow-start <what you want done>` | You want the agent to do a piece of work by following your workflow file. |
 | `/hr-watch` | You are starting a long session and want a hand-off written before the context fills. |
-| `/hr-handoff` | You want that hand-off and a fresh context right now. |
+| `/hr-handoff` | You want that hand-off written right now so a fresh context can pick up immediately. |
+| `/hr-resume` | *(Antigravity)* You want to manually resume from the latest HR hand-off in the current session (starting a new conversation in the same workspace also auto-resumes via `SessionStart`). |
 | `/hr-off` | You want the context watch off. |
-| `/agent-sidebar` | You want the Agents pane open. It also opens by itself when a background agent starts. |
+| `/agent-sidebar` | You want the Agents pane open. |
 
 ---
 
@@ -241,8 +281,14 @@ appear, which is its proof that the hand-off is written.
 
    ![The plugin's hand-off request arriving in the conversation as a prompt from the plugin, after the arming reply](docs/images/hr-handoff.png)
 
-3. **When the header shows `HR ready`, type `/clear`.** The plugin puts a resume prompt in front of the
-   new context, and the new context continues from the hand-off's "Next three actions".
+3. **When the header shows `HR ready`, start a fresh context:**
+   - **In Claude Code:** type `/clear` (or in `auto` mode the plugin runs `/clear` for you). The plugin
+     puts a resume prompt in front of the new context, and the new context continues from the
+     hand-off's "Next three actions".
+   - **In Google Antigravity:** open a **new conversation** in the same workspace (or click **Resume in
+     New Chat** in the **Agents & HR** side panel). The plugin's `SessionStart` hook automatically
+     injects the `[HR] Successor start…` resume prompt into the new session and re-arms the watch (you
+     can also run `/hr-resume` manually in any conversation).
 
    ![A fresh context whose first prompt is the plugin's resume message, with the same four agents still in the pane](docs/images/hr-resumed.png)
 
@@ -324,9 +370,11 @@ role agents with Claude Code's own `Agent` tool, for example
 The pane is your window onto them. The watch keeps the orchestrator going across context resets, and a
 background agent can run the engine through its Skill tool.
 
-[`examples/Native-Agent-Fleet-WORKFLOW.md`](examples/Native-Agent-Fleet-WORKFLOW.md) is a complete fleet
-workflow that does all of this. Each part your repository supplies, such as its methodology document,
-item tracker, naming, review chain and gates, is marked with a `<slot: …>` placeholder.
+[`examples/Native-Agent-Fleet-WORKFLOW.md`](examples/Native-Agent-Fleet-WORKFLOW.md) (for Claude Code)
+and [`examples/Antigravity-Agent-Fleet-WORKFLOW.md`](examples/Antigravity-Agent-Fleet-WORKFLOW.md) (for
+Google Antigravity) are complete fleet workflows that do all of this. Each part your repository
+supplies, such as its methodology document, item tracker, naming, review chain and gates, is marked
+with a `<slot: …>` placeholder.
 
 ### What a repo must provide
 
@@ -364,14 +412,17 @@ These were measured, not assumed:
 
 ## Loading the plugin
 
-- **Subscribers** install from this marketplace, as in [Install](#install), and update through
-  `/plugin`.
-- **Developers** working on a local clone point the `CLAUDE_CODE_PLUGIN_DIRS` environment variable at
-  the clone, which reloads the plugin as files change. While doing that, disable the installed copy,
-  through `/plugin` or its entry in your settings' `enabledPlugins`.
+- **Google Antigravity:** install globally into your profile with `agy plugin install ./workflow-orchestrator`
+  (validate locally with `agy plugin validate ./workflow-orchestrator`), or load per-workspace under
+  `.agents/plugins/workflow-orchestrator`.
+- **Claude Code subscribers:** install from this marketplace, as in [Install](#install), and update
+  through `/plugin`.
+- **Claude Code developers:** working on a local clone, point the `CLAUDE_CODE_PLUGIN_DIRS` environment
+  variable at the clone, which reloads the plugin as files change. While doing that, disable the
+  installed copy, through `/plugin` or its entry in your settings' `enabledPlugins`.
 
-Never load both at once. Both copies would register the same commands, tools and pane, and you would see
-each one twice.
+Never load two copies in the same host at once. Both copies would register the same commands, tools and
+pane, and you would see each one twice.
 
 ---
 
@@ -384,8 +435,11 @@ routing. [`examples/README.md`](examples/README.md) explains which example to st
 
 ## Contributing
 
-- **Version in two places.** A release bumps the version in both `.claude-plugin/plugin.json` and
-  `.claude-plugin/marketplace.json`, and adds a `CHANGELOG.md` entry.
+- **Version in three places.** A release bumps the version in `.antigravity-plugin/plugin.json`,
+  `.claude-plugin/plugin.json`, and `.claude-plugin/marketplace.json`, and adds a `CHANGELOG.md` entry.
+- **Run the tests.** Run `node --test tests/antigravity.test.mjs` for the Antigravity runtime and
+  manifests, and `claude plugin validate` / `claude plugin test` / `tsc` when touching Claude Code's
+  `hooks/`, `types/`, or `tests/sidebar.test.tsx`.
 - **Examples stay sanitized.** The examples must never contain organization names, confidential details,
   or absolute internal paths. Private or custom skill names are marked as examples.
 - **The engine is self-contained.** `skills/workflow-start/SKILL.md` must not depend on anything outside
@@ -397,14 +451,19 @@ routing. [`examples/README.md`](examples/README.md) explains which example to st
 ## What's in the box
 
 ```text
-.claude-plugin/   plugin and marketplace manifests
-skills/           the workflow-start engine, a skill you invoke as /workflow-start and agents can call
-commands/         the /workflow-capture authoring command
-hooks/            the Agents pane, the context gauge, the context watch, and the three tools
-types/            type definitions for the plugin's hooks module
-tests/            tests for the hooks module
-docs/             the authoring guide and the README images
-examples/         a minimal pipeline, two real sanitized pipelines, and the fleet template
+.antigravity-plugin/  Google Antigravity plugin manifest
+.claude-plugin/       Claude Code plugin and marketplace manifests
+skills/               the shared workflow-start engine (/workflow-start)
+antigravity/          Antigravity slash-command skills, lifecycle hooks, stdio MCP server, and MCP App UI
+hooks.json            Antigravity lifecycle hooks definition
+mcp_config.json       Antigravity stdio MCP server configuration
+assets/               plugin icon (logo.svg)
+commands/             Claude Code /workflow-capture authoring command
+hooks/                Claude Code Agents pane, context gauge, context watch, and tools
+types/                type definitions for the Claude Code hooks module
+tests/                tests for both the Claude Code hooks module and the Antigravity runtime
+docs/                 the authoring guide and the README images
+examples/             minimal, sanitized real pipelines, and fleet templates for Claude Code & Antigravity
 ```
 
 ---
