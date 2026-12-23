@@ -18,24 +18,16 @@ import {
   rosterRow,
   seeHandoffSync,
   mutateWorkspace,
+  parseCliDataDir,
+  publishDataDir,
+  unsafePathText,
+  isSafePath,
 } from './state.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_RESOURCE_URI = 'ui://workflow-orchestrator/agents-pane.html';
 const UI_FILE_PATH = path.join(__dirname, 'ui', 'agents-pane.html');
 const SERVER_VERSION = '2.5.0';
-
-function parseCliDataDir(argv = process.argv.slice(2)) {
-  for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === '--data-dir' && typeof argv[i + 1] === 'string') {
-      return argv[i + 1];
-    }
-    if (argv[i].startsWith('--data-dir=')) {
-      return argv[i].slice('--data-dir='.length);
-    }
-  }
-  return undefined;
-}
 
 export function buildToolsList() {
   return [
@@ -187,7 +179,12 @@ function liveWorkspaceStatus(dataDir, workspaceRoot, now = Date.now()) {
 }
 
 export function executeMcpTool(name, args = {}, { dataDir = resolveDataDir(), now = Date.now() } = {}) {
-  const workspaceRoot = typeof args?.workspaceRoot === 'string' ? args.workspaceRoot : undefined;
+  const workspaceRoot =
+    typeof args?.workspaceRoot === 'string' && args.workspaceRoot.trim() !== '' ? args.workspaceRoot.trim() : undefined;
+  // Refused before any folder is made or anything is stored under it.
+  if (workspaceRoot !== undefined && !isSafePath(workspaceRoot)) {
+    return { isError: true, content: [{ type: 'text', text: unsafePathText('workspaceRoot') }] };
+  }
 
   if (name === 'agents') {
     const { bucket, workspaceRoot: wsRoot } = liveWorkspaceStatus(dataDir, workspaceRoot, now);
@@ -340,7 +337,14 @@ export function handleJsonRpcMessage(msg, options = {}) {
   if (method === 'tools/call') {
     const toolName = params?.name;
     const toolArgs = params?.arguments ?? {};
-    const result = executeMcpTool(toolName, toolArgs, options);
+    let result;
+    try {
+      result = executeMcpTool(toolName, toolArgs, options);
+    } catch (error) {
+      // A tool that throws (a read-only or full disk) still answers, as a failed tool call.
+      const reason = error instanceof Error ? error.message : String(error);
+      result = { isError: true, content: [{ type: 'text', text: `HR: ${toolName} failed: ${reason}` }] };
+    }
     return {
       jsonrpc: '2.0',
       id,
@@ -430,6 +434,25 @@ function startStdioServer(dataDir) {
     }
   };
 
+  // Every request gets a reply. One that makes the handler throw gets a JSON-RPC internal error
+  // with its id; swallowed, the client would wait for it until its own timeout.
+  const dispatch = (text) => {
+    let msg;
+    try {
+      msg = JSON.parse(text);
+    } catch {
+      return; // Not JSON: there is no id to answer.
+    }
+    try {
+      send(handleJsonRpcMessage(msg, { dataDir }));
+    } catch (error) {
+      if (msg && typeof msg === 'object' && msg.id !== undefined && msg.id !== null) {
+        const reason = error instanceof Error ? error.message : String(error);
+        send({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: `Internal error: ${reason}` } });
+      }
+    }
+  };
+
   const drainBuffer = () => {
     while (buffer.length > 0) {
       // Skip leading CR/LF whitespace between messages in ndjson mode.
@@ -455,12 +478,7 @@ function startStdioServer(dataDir) {
         if (buffer.length < bodyStart + contentLen) return;
         const bodyText = buffer.subarray(bodyStart, bodyStart + contentLen).toString('utf8');
         buffer = buffer.subarray(bodyStart + contentLen);
-        try {
-          const msg = JSON.parse(bodyText);
-          send(handleJsonRpcMessage(msg, { dataDir }));
-        } catch {
-          // Ignore malformed packet.
-        }
+        dispatch(bodyText);
         continue;
       }
 
@@ -470,12 +488,7 @@ function startStdioServer(dataDir) {
       const line = buffer.subarray(0, newlineIdx).toString('utf8').trim();
       buffer = buffer.subarray(newlineIdx + 1);
       if (!line) continue;
-      try {
-        const msg = JSON.parse(line);
-        send(handleJsonRpcMessage(msg, { dataDir }));
-      } catch {
-        // Ignore malformed line.
-      }
+      dispatch(line);
     }
   };
 
@@ -488,5 +501,6 @@ function startStdioServer(dataDir) {
 const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
   const dataDir = resolveDataDir(parseCliDataDir());
+  publishDataDir(dataDir);
   startStdioServer(dataDir);
 }

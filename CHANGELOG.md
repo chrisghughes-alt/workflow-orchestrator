@@ -22,6 +22,24 @@ All notable changes to this project are documented here. This project adheres to
   - `examples/Antigravity-Agent-Fleet-WORKFLOW.md` fleet template and `tests/antigravity.test.mjs`
     automated test suite.
 
+### Fixed before release (code review of the Antigravity module)
+- `/hr-handoff` sees the hand-off written in the same turn; the turn that writes a hand-off no longer
+  counts as work since it, so a fresh hand-off is not called stale five minutes later.
+- The watch belongs to the conversation that armed it: a subagent or a second chat in the workspace is
+  not measured or nudged, and a subagent's start is not handed the successor prompt.
+- Re-arming in the conversation that wrote the hand-off (`/hr-resume`) asks again once the context has
+  grown ten points, instead of waiting for a drop that an Antigravity conversation never has.
+- The gauge keeps the last reported token count when a read finds none, marks a file-size guess as an
+  estimate, and reads `file://` transcript paths with spaces or a Windows drive.
+- `state.json` is written under a lock and only when something changed; hooks and the MCP server agree
+  on the data folder; a tool call lands in the bucket the hooks use; the side panel stays on its own
+  workspace; an unusable `workspaceRoot` is refused before any folder is made.
+- The agents roster records failed kills, sends and swarm adds as failures, resolves spawns whose tool
+  call has no id, limits swarm kill and model changes to that swarm, marks finished subagents done,
+  and starts clean in a new conversation.
+- The MCP server answers a request that throws; the manifest lists `./skills` so `/workflow-start`
+  loads in Antigravity; "Resume in New Chat" sends `/hr-resume` instead of a second copy of the prompt.
+
 ### Changed
 - `skills/workflow-start/SKILL.md` notes Antigravity's tool equivalents (`view_file` / `read_file`,
   `ask_question`, `lookup_skill`) alongside Claude Code's (`Read`, `AskUserQuestion`).

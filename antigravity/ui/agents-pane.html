@@ -257,6 +257,7 @@
   <script>
     const SILENT_MS = 10 * 60_000;
     const DONE = new Set(['completed', 'failed', 'killed', 'errored', 'canceled', 'cancelled']);
+    const ACTIVE = new Set(['running', 'pending', 'waiting']);
     let nextRpcId = 1;
     const pendingRpc = new Map();
     let latestState = null;
@@ -333,8 +334,16 @@
       return { label: `▶ ${act}`, cls: 'st-running' };
     }
 
+    // The workspace this panel shows. The first reply names it; every later call sends it, so a
+    // hook firing in another open workspace cannot switch this panel, or its buttons, to that one.
+    let pinnedWorkspaceRoot = '';
+
     async function callTool(name, args = {}) {
-      const res = await sendRequest('tools/call', { name, arguments: args });
+      const withRoot =
+        pinnedWorkspaceRoot && args.workspaceRoot === undefined ? { ...args, workspaceRoot: pinnedWorkspaceRoot } : args;
+      const res = await sendRequest('tools/call', { name, arguments: withRoot });
+      const root = res?.structuredContent?.workspaceRoot;
+      if (!pinnedWorkspaceRoot && typeof root === 'string' && root) pinnedWorkspaceRoot = root;
       return res;
     }
 
@@ -356,16 +365,18 @@
       const rows = Array.isArray(data.agents) ? data.agents : [];
       const gauge = data.gauge || {};
       const hr = data.hr || { phase: 'off' };
-      const running = rows.filter((r) => !DONE.has(r.status)).length;
-      const done = rows.length - running;
+      const running = rows.filter((r) => ACTIVE.has(r.status)).length;
+      const done = rows.filter((r) => DONE.has(r.status)).length;
+      const idle = rows.length - running - done;
       const spent = rows.reduce((sum, r) => sum + (r.tokensOut || 0), 0);
 
       const pct = typeof gauge.percent === 'number' ? Math.round(gauge.percent) : null;
       const summaryParts = [
-        `ctx used ${pct === null ? '?' : pct}%`,
+        `ctx used ${pct === null ? '?' : `${gauge.estimated ? '~' : ''}${pct}`}%`,
         `${running} running`,
         `${done} done`,
       ];
+      if (idle > 0) summaryParts.push(`${idle} idle`);
       if (spent > 0) summaryParts.push(`${fmtTokens(spent)} out`);
       document.getElementById('summaryLine').textContent = summaryParts.join(' · ');
 
@@ -445,19 +456,23 @@
 
         if (hr.phase === 'ready' && hr.handoffPath) {
           addBtn('Resume in New Chat', 'ready-btn', async () => {
-            const status = await callTool('hr_status', {});
-            const prompt = status?.structuredContent?.resumePrompt || '/hr-resume';
+            // Only the short command is sent, never the resume prompt. A new conversation is given
+            // that prompt by the SessionStart hook, so sending it too would resume twice; and a host
+            // that ignores the new-chat hint runs /hr-resume here, which is a supported resume.
             sendRequest('ui/message', {
               role: 'user',
-              content: { type: 'text', text: prompt },
+              content: { type: 'text', text: '/hr-resume' },
               _meta: { 'com.google.antigravity/message': { target: 'new' } },
             })
-              .then(() => showToast('Started successor conversation.'))
+              .then(() =>
+                showToast('Resume sent. If no new conversation opened, open one in this project: it resumes by itself.'),
+              )
               .catch(() => showToast('Open a new conversation in this project to auto-resume.'));
           });
 
           addBtn('Open Handoff', '', () => {
-            const uri = hr.handoffPath.startsWith('/') ? `file://${hr.handoffPath}` : `file:///${hr.handoffPath.replace(/\\\\/g, '/')}`;
+            const slashed = hr.handoffPath.replace(/\\/g, '/');
+            const uri = encodeURI(slashed.startsWith('/') ? `file://${slashed}` : `file:///${slashed}`);
             sendRequest('com.google.antigravity/toggle-aux-pane', {
               tabType: 'fileView',
               uri,
@@ -530,7 +545,7 @@
 
         meta.append(stSpan, statsSpan);
 
-        const quietMs = isDone ? 0 : now - (row.lastAt || row.startedAt || now);
+        const quietMs = ACTIVE.has(row.status) ? now - (row.lastAt || row.startedAt || now) : 0;
         if (quietMs > SILENT_MS) {
           const silentSpan = document.createElement('span');
           silentSpan.className = 'silent-flag';

@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
+  ACTIVE_STATUSES,
   DONE_STATUSES,
   blankAgentRow,
   defaultHrState,
@@ -9,6 +12,7 @@ import {
   isStaleHandoff,
   mutateWorkspace,
   nudgeText,
+  parseCliDataDir,
   pruneAgents,
   resolveDataDir,
   resumeText,
@@ -96,6 +100,49 @@ function mapAntigravitySubagentState(liveState) {
   }
 }
 
+const SPAWN_IN_FLIGHT_MS = 2 * 60_000;
+
+/** A conversation the roster knows as a spawned subagent: it is not the orchestrator. */
+function isSubagentConversation(bucket, id) {
+  const row = id ? bucket.agents?.[id] : undefined;
+  return Boolean(row && row.type !== 'swarm');
+}
+
+/** A subagent's own SessionStart can arrive before the spawning call returns its id. */
+function isSpawnInFlight(bucket, at) {
+  return Object.values(bucket.agents ?? {}).some(
+    (row) => row.status === 'pending' && at - row.startedAt < SPAWN_IN_FLIGHT_MS,
+  );
+}
+
+/**
+ * State is kept per workspace, and a workspace holds more than one conversation: subagents, and
+ * chats the user opened for something else. The watch belongs to the conversation that armed it
+ * (`sourceConversationId`); the others must not be measured, nudged or let move the gauge.
+ */
+function isWatchedConversation(hr, id) {
+  return !id || !hr?.sourceConversationId || hr.sourceConversationId === id;
+}
+
+function swarmWorkerNames(args) {
+  const base = typeof args?.name === 'string' ? args.name.trim() : '';
+  if (!base) return [];
+  const count = Array.isArray(args.tasks) && args.tasks.length > 0
+    ? args.tasks.length
+    : typeof args.n === 'number' && args.n > 1
+      ? args.n
+      : 1;
+  return count > 1 ? Array.from({ length: count }, (_, i) => `${base}-${i + 1}`) : [base];
+}
+
+/** The rows of one swarm: its own row, or its numbered workers. Never a subagent with a like name. */
+function isSwarmRowOf(id, row, target) {
+  if (row.type !== 'swarm' || !target) return false;
+  if (id === `swarm:${target}`) return true;
+  const rest = id.startsWith(`swarm:${target}-`) ? id.slice(`swarm:${target}-`.length) : '';
+  return /^\d+$/.test(rest);
+}
+
 export function handleHookEvent(input, { dataDir = resolveDataDir(), now = Date.now() } = {}) {
   if (!input || typeof input !== 'object') return {};
 
@@ -104,11 +151,23 @@ export function handleHookEvent(input, { dataDir = resolveDataDir(), now = Date.
   const workspaceHint = {
     workspacePaths: input.workspacePaths,
     cwd: input.cwd,
+    fromHook: true,
   };
 
   if (eventName === 'SessionStart') {
     const { result } = mutateWorkspace(dataDir, workspaceHint, (bucket) => {
+      // A subagent's start is not a successor: it must not be handed the hand-off, nor use it up.
+      if (isSubagentConversation(bucket, conversationId) || isSpawnInFlight(bucket, now)) return {};
+
+      if (conversationId && conversationId !== bucket.activeConversationId) {
+        // A new conversation: rows that finished or went idle under the last one are history.
+        bucket.agents = Object.fromEntries(
+          Object.entries(bucket.agents ?? {}).filter(([, row]) => ACTIVE_STATUSES.has(row.status)),
+        );
+        bucket.pendingSpawns = {};
+      }
       bucket.activeConversationId = conversationId ?? bucket.activeConversationId;
+      bucket.turnStartedAt = undefined;
       bucket.updatedAt = now;
 
       let hr = bucket.hr ?? defaultHrState();
@@ -125,6 +184,7 @@ export function handleHookEvent(input, { dataDir = resolveDataDir(), now = Date.
           ...hr,
           phase: 'armed',
           waitsForDrop: true,
+          nudgeAbovePercent: undefined,
           nudgedAt: undefined,
           handoffAt: undefined,
           workedSince: undefined,
@@ -152,12 +212,17 @@ export function handleHookEvent(input, { dataDir = resolveDataDir(), now = Date.
 
   if (eventName === 'PreInvocation') {
     const { result } = mutateWorkspace(dataDir, workspaceHint, (bucket) => {
-      bucket.activeConversationId = conversationId ?? bucket.activeConversationId;
       const hr = bucket.hr ?? defaultHrState();
+      if (isSubagentConversation(bucket, conversationId)) return {};
+      if (isOn(hr) && !isWatchedConversation(hr, conversationId)) return {};
+      bucket.activeConversationId = conversationId ?? bucket.activeConversationId;
+      // When this turn began, so Stop can tell the turn that wrote a hand-off from a later one.
+      if (input.invocationNum === 0 || bucket.turnStartedAt === undefined) bucket.turnStartedAt = now;
       const gauge = estimateContextGauge({
         transcriptPath: input.transcriptPath,
         modelName: input.modelName,
         windowTokens: hr.windowTokens,
+        previous: bucket.gauge,
       });
       bucket.gauge = gauge;
       bucket.updatedAt = now;
@@ -229,7 +294,8 @@ export function handleHookEvent(input, { dataDir = resolveDataDir(), now = Date.
         bucket.pendingSpawns = { ...(bucket.pendingSpawns ?? {}), [callId]: pendingIds };
       } else if (name === 'send_message' && typeof args.Recipient === 'string' && args.Recipient.trim()) {
         const id = args.Recipient.trim();
-        const prev = map[id] ?? blankAgentRow(id, now);
+        const known = map[id];
+        const prev = known ?? blankAgentRow(id, now);
         map[id] = {
           ...prev,
           status: 'running',
@@ -237,18 +303,14 @@ export function handleHookEvent(input, { dataDir = resolveDataDir(), now = Date.
           endedAt: undefined,
           steps: prev.steps + 1,
           lastAt: now,
+          // What to put back if the send fails; `null` means this send made the row.
+          beforeMessage: known
+            ? { status: known.status, activity: known.activity, endedAt: known.endedAt ?? null }
+            : null,
         };
       } else if (name === 'swarm' && typeof args.action === 'string') {
         if (args.action === 'add' && typeof args.name === 'string' && args.name.trim()) {
-          const base = args.name.trim();
-          const count = Array.isArray(args.tasks) && args.tasks.length > 0
-            ? args.tasks.length
-            : typeof args.n === 'number' && args.n > 1
-              ? args.n
-              : 1;
-          const workerNames = count > 1
-            ? Array.from({ length: count }, (_, i) => `${base}-${i + 1}`)
-            : [base];
+          const workerNames = swarmWorkerNames(args);
           workerNames.forEach((workerName, idx) => {
             const id = `swarm:${workerName}`;
             const sliceDesc = Array.isArray(args.tasks) && args.tasks[idx] ? args.tasks[idx] : args.brief;
@@ -277,12 +339,14 @@ export function handleHookEvent(input, { dataDir = resolveDataDir(), now = Date.
     if (!toolCall || typeof toolCall !== 'object') return {};
     const name = toolCall.name;
     const args = toolCall.args ?? {};
-    const callId = toolCall.id ?? '';
     const hasError = Boolean(input.error);
 
     mutateWorkspace(dataDir, workspaceHint, (bucket) => {
       bucket.updatedAt = now;
       const map = { ...(bucket.agents ?? {}) };
+      // PreToolUse keyed a call with no id by the clock, which this hook cannot recompute; such a
+      // call is matched to the oldest spawn still waiting.
+      const callId = toolCall.id ?? Object.keys(bucket.pendingSpawns ?? {})[0] ?? '';
 
       if (name === 'invoke_subagent') {
         const pendingIds = bucket.pendingSpawns?.[callId] ?? [];
@@ -305,16 +369,26 @@ export function handleHookEvent(input, { dataDir = resolveDataDir(), now = Date.
         if (bucket.pendingSpawns) delete bucket.pendingSpawns[callId];
       } else if (name === 'send_message' && typeof args.Recipient === 'string' && args.Recipient.trim()) {
         const id = args.Recipient.trim();
-        const prev = map[id] ?? blankAgentRow(id, now);
-        map[id] = {
-          ...prev,
-          status: hasError ? 'failed' : 'running',
-          activity: hasError ? '' : 'working',
-          lastAt: now,
-        };
+        const { beforeMessage, ...prev } = map[id] ?? blankAgentRow(id, now);
+        if (!hasError) {
+          map[id] = { ...prev, status: 'running', activity: 'working', lastAt: now };
+        } else if (beforeMessage) {
+          // The send failed, not the agent: it is as it was before the send.
+          map[id] = {
+            ...prev,
+            status: beforeMessage.status,
+            activity: beforeMessage.activity,
+            endedAt: beforeMessage.endedAt ?? undefined,
+            lastAt: now,
+          };
+        } else {
+          delete map[id];
+        }
       } else if (name === 'manage_subagents') {
         const action = args.Action;
-        if (action === 'kill' && Array.isArray(args.ConversationIds)) {
+        if (hasError && action !== 'list') {
+          // A refused kill stopped nothing.
+        } else if (action === 'kill' && Array.isArray(args.ConversationIds)) {
           for (const id of args.ConversationIds) {
             if (typeof id === 'string' && map[id]) {
               map[id] = { ...map[id], status: 'killed', activity: '', endedAt: now, lastAt: now };
@@ -351,23 +425,26 @@ export function handleHookEvent(input, { dataDir = resolveDataDir(), now = Date.
             };
           }
         }
-      } else if (name === 'swarm' && !hasError) {
+      } else if (name === 'swarm' && hasError) {
+        if (args.action === 'add') {
+          // PreToolUse drew these rows as running; the add failed, so they never ran.
+          for (const workerName of swarmWorkerNames(args)) {
+            const id = `swarm:${workerName}`;
+            if (map[id]) map[id] = { ...map[id], status: 'failed', activity: '', endedAt: now, lastAt: now };
+          }
+        }
+      } else if (name === 'swarm') {
         if (args.action === 'kill' && typeof args.name === 'string') {
           const target = args.name.trim();
           for (const [id, row] of Object.entries(map)) {
-            if (id === `swarm:${target}` || row.name === target || row.name?.startsWith(`${target}-`)) {
+            if (isSwarmRowOf(id, row, target)) {
               map[id] = { ...row, status: 'killed', activity: '', endedAt: now, lastAt: now };
             }
           }
         } else if (args.action === 'model' && typeof args.model === 'string') {
           const target = typeof args.name === 'string' ? args.name.trim() : '';
           for (const [id, row] of Object.entries(map)) {
-            if (
-              target === 'all' ||
-              id === `swarm:${target}` ||
-              row.name === target ||
-              (target && row.name?.startsWith(`${target}-`))
-            ) {
+            if ((target === 'all' && row.type === 'swarm') || isSwarmRowOf(id, row, target)) {
               map[id] = { ...row, model: args.model, lastAt: now };
             }
           }
@@ -386,30 +463,34 @@ export function handleHookEvent(input, { dataDir = resolveDataDir(), now = Date.
 
   if (eventName === 'Stop') {
     const { result } = mutateWorkspace(dataDir, workspaceHint, (bucket) => {
+      let hr = bucket.hr ?? defaultHrState();
+      // A subagent's turn end, or another chat's, says nothing about the watched conversation.
+      if (isSubagentConversation(bucket, conversationId)) return {};
+      if (isOn(hr) && !isWatchedConversation(hr, conversationId)) return {};
       bucket.activeConversationId = conversationId ?? bucket.activeConversationId;
       bucket.updatedAt = now;
+      const turnStartedAt = bucket.turnStartedAt;
+      bucket.turnStartedAt = undefined;
 
-      // Reconcile background subagent completion when Antigravity reports fullyIdle: true.
+      // Antigravity reports fullyIdle when nothing is left running in the background: a subagent
+      // still drawn as working has finished, and a swarm worker is no longer working.
       if (input.fullyIdle === true && bucket.agents) {
         const map = { ...bucket.agents };
         for (const [id, row] of Object.entries(map)) {
-          if (row.type !== 'swarm' && (row.status === 'running' || row.status === 'pending')) {
-            map[id] = {
-              ...row,
-              status: 'idle',
-              activity: '',
-              lastAt: now,
-            };
-          }
+          if (row.status !== 'running' && row.status !== 'pending') continue;
+          map[id] =
+            row.type === 'swarm'
+              ? { ...row, status: 'idle', activity: '', lastAt: now }
+              : { ...row, status: 'completed', activity: '', endedAt: now, lastAt: now };
         }
         bucket.agents = map;
       }
 
-      let hr = bucket.hr ?? defaultHrState();
       const gauge = estimateContextGauge({
         transcriptPath: input.transcriptPath,
         modelName: input.modelName,
         windowTokens: hr.windowTokens,
+        previous: bucket.gauge,
       });
       bucket.gauge = gauge;
 
@@ -432,6 +513,11 @@ export function handleHookEvent(input, { dataDir = resolveDataDir(), now = Date.
 
       // 2. If already ready and a subsequent normal turn ended, mark workedSince for staleness tracking.
       if (hr.phase === 'ready' && input.terminationReason === 'NO_TOOL_CALL') {
+        // PostToolUse already moved the watch to `ready` inside the turn that wrote the file. That
+        // turn ending is not work done since the hand-off; only a turn begun after it is.
+        const isWritingTurn =
+          typeof turnStartedAt === 'number' && typeof hr.handoffAt === 'number' && turnStartedAt <= hr.handoffAt;
+        if (isWritingTurn) return {};
         const updated = {
           ...hr,
           workedSince: true,
@@ -449,7 +535,10 @@ export function handleHookEvent(input, { dataDir = resolveDataDir(), now = Date.
       ) {
         const isAsked = hr.handsOffNow === true;
         const percent = gauge.percent;
-        const isDue = percent !== undefined && !hr.waitsForDrop && percent >= hr.threshold;
+        const isDue =
+          percent !== undefined &&
+          !hr.waitsForDrop &&
+          percent >= Math.max(hr.threshold, hr.nudgeAbovePercent ?? 0);
         if (isAsked || isDue) {
           bucket.hr = {
             ...hr,
@@ -457,6 +546,7 @@ export function handleHookEvent(input, { dataDir = resolveDataDir(), now = Date.
             nudgedAt: now,
             handsOffNow: undefined,
             handoffPath: undefined,
+            nudgeAbovePercent: undefined,
             ...(conversationId ? { sourceConversationId: conversationId } : {}),
           };
           return {
@@ -490,12 +580,9 @@ async function main() {
     process.stdout.write('{}\n');
     return;
   }
-  const output = handleHookEvent(input);
+  const output = handleHookEvent(input, { dataDir: resolveDataDir(parseCliDataDir()) });
   process.stdout.write(`${JSON.stringify(output ?? {})}\n`);
 }
-
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 
 const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {

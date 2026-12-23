@@ -12,6 +12,7 @@ import {
   HR_STALE_MS,
   armWatch,
   disarmWatch,
+  estimateContextGauge,
   getWorkspaceSnapshot,
   isSafePath,
   isStaleHandoff,
@@ -76,7 +77,9 @@ test('manifests coexist cleanly with no root plugin.json and synchronized versio
 
   // Claude Code manifest must not reference antigravity/skills so commands never list twice in Claude Code.
   assert.equal(claude.skills, undefined);
-  assert.deepEqual(agy.skills, ['./antigravity/skills']);
+  // Both folders are named: the shared engine (`skills/workflow-start`) must load in Antigravity
+  // whether or not an explicit list replaces the default folder.
+  assert.deepEqual(agy.skills, ['./skills', './antigravity/skills']);
 });
 
 test('all shared and Antigravity skills have valid frontmatter matching directory names without duplicates', () => {
@@ -544,6 +547,338 @@ test('mcp-server.mjs handles JSON-RPC initialize, UI resource read, and tool cal
     assert.match(responses[2].result.content[0].text, /HR armed on .* \(nudge, 45%\)/);
     assert.deepEqual(JSON.parse(responses[3].result.content[0].text), []);
     assert.equal(responses[3].result.structuredContent.hr.threshold, 45);
+  } finally {
+    env.cleanup();
+  }
+});
+
+// ---- Review fixes -------------------------------------------------------------------------------
+
+const hook = (env, event, at) => handleHookEvent(event, { dataDir: env.dataDir, now: at });
+const hrOf = (env, ws = env.wsA) => getWorkspaceSnapshot(env.dataDir, { workspaceRoot: ws }).bucket.hr;
+const agentsOf = (env, ws = env.wsA) => getWorkspaceSnapshot(env.dataDir, { workspaceRoot: ws }).bucket.agents;
+
+function writeTranscript(env, name, tokens) {
+  const file = path.join(env.base, name);
+  fs.writeFileSync(file, `${JSON.stringify({ usage: { promptTokenCount: tokens } })}\n`, 'utf8');
+  return file;
+}
+
+function writeHandoff(env, name, mtimeMs) {
+  const file = path.join(env.wsA, '.runs', 'hr', 'handoffs', name);
+  fs.writeFileSync(file, '## Phases run so far\n\n## Next three actions\n', 'utf8');
+  fs.utimesSync(file, new Date(mtimeMs), new Date(mtimeMs));
+  return file;
+}
+
+test('hr_handoff: the file written in the same turn is seen, and Stop does not ask again', () => {
+  const env = makeTempEnv();
+  try {
+    const stopEvent = {
+      hookEventName: 'Stop',
+      conversationId: 'conv-1',
+      workspacePaths: [env.wsA],
+      terminationReason: 'NO_TOOL_CALL',
+    };
+    hook(env, { hookEventName: 'PreInvocation', conversationId: 'conv-1', workspacePaths: [env.wsA], invocationNum: 0 }, 9_000);
+    const asked = executeMcpTool('hr_handoff', { workspaceRoot: env.wsA }, { dataDir: env.dataDir, now: 10_000 });
+    assert.equal(asked.structuredContent.status, 'requested');
+    assert.equal(hrOf(env).phase, 'nudged');
+    assert.equal(hrOf(env).nudgedAt, 10_000);
+
+    // A second request before the file exists keeps the first request's time.
+    executeMcpTool('hr_handoff', { workspaceRoot: env.wsA }, { dataDir: env.dataDir, now: 10_500 });
+    assert.equal(hrOf(env).nudgedAt, 10_000);
+
+    const file = writeHandoff(env, 'orchestrator-handoff-20261223-0900.md', 11_000);
+    const status = executeMcpTool('hr_status', { workspaceRoot: env.wsA }, { dataDir: env.dataDir, now: 12_000 });
+    assert.equal(status.structuredContent.hr.phase, 'ready');
+    assert.equal(status.structuredContent.hr.handoffPath, file);
+
+    // The turn that wrote the file ends: no second nudge, and it is not work since the hand-off.
+    assert.deepEqual(hook(env, stopEvent, 13_000), {});
+    assert.equal(hrOf(env).phase, 'ready');
+    assert.equal(hrOf(env).workedSince, undefined);
+    assert.equal(isStaleHandoff(hrOf(env), 11_000 + HR_STALE_MS + 1), false);
+
+    // A later turn is work since the hand-off, so the hand-off can then go stale.
+    hook(env, { hookEventName: 'PreInvocation', conversationId: 'conv-1', workspacePaths: [env.wsA], invocationNum: 0 }, 14_000);
+    hook(env, stopEvent, 15_000);
+    assert.equal(hrOf(env).workedSince, true);
+    assert.equal(isStaleHandoff(hrOf(env), 11_000 + HR_STALE_MS + 1), true);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('a subagent or a second chat is not measured, nudged or handed the successor prompt', () => {
+  const env = makeTempEnv();
+  try {
+    const big = writeTranscript(env, 'big.jsonl', 9_000);
+    const small = writeTranscript(env, 'small.jsonl', 1_000);
+    hook(env, { hookEventName: 'SessionStart', conversationId: 'conv-1', workspacePaths: [env.wsA] }, 1_000);
+    armWatch({ dataDir: env.dataDir, workspaceRoot: env.wsA, windowTokens: 10_000, now: 2_000 });
+    assert.equal(hrOf(env).sourceConversationId, 'conv-1');
+
+    // A subagent is spawned and becomes a known row.
+    const call = { id: 'call-1', name: 'invoke_subagent', args: { Subagents: [{ Role: 'planner', Prompt: 'plan' }] } };
+    hook(env, { hookEventName: 'PreToolUse', conversationId: 'conv-1', workspacePaths: [env.wsA], toolCall: call }, 3_000);
+    // Its own SessionStart arrives while the spawn is still in flight: nothing is injected.
+    assert.deepEqual(hook(env, { hookEventName: 'SessionStart', conversationId: 'sub-1', workspacePaths: [env.wsA] }, 3_100), {});
+    hook(
+      env,
+      { hookEventName: 'PostToolUse', conversationId: 'conv-1', workspacePaths: [env.wsA], toolCall: call, result: '{"conversationId":"sub-1"}' },
+      3_200,
+    );
+    assert.equal(agentsOf(env)['sub-1'].status, 'running');
+
+    // The subagent's over-full transcript neither nudges nor moves the gauge; nor does another chat's.
+    for (const id of ['sub-1', 'chat-2']) {
+      const stop = hook(
+        env,
+        { hookEventName: 'Stop', conversationId: id, workspacePaths: [env.wsA], transcriptPath: big, terminationReason: 'NO_TOOL_CALL' },
+        4_000,
+      );
+      assert.deepEqual(stop, {}, `${id} must not be nudged`);
+      hook(env, { hookEventName: 'PreInvocation', conversationId: id, workspacePaths: [env.wsA], transcriptPath: big }, 4_100);
+    }
+    const snap = getWorkspaceSnapshot(env.dataDir, { workspaceRoot: env.wsA }).bucket;
+    assert.equal(snap.hr.phase, 'armed');
+    assert.equal(snap.gauge.percent, undefined);
+    assert.equal(snap.activeConversationId, 'conv-1');
+
+    // The watched conversation is measured and nudged.
+    hook(env, { hookEventName: 'PreInvocation', conversationId: 'conv-1', workspacePaths: [env.wsA], transcriptPath: small }, 5_000);
+    assert.equal(getWorkspaceSnapshot(env.dataDir, { workspaceRoot: env.wsA }).bucket.gauge.percent, 10);
+    const nudge = hook(
+      env,
+      { hookEventName: 'Stop', conversationId: 'conv-1', workspacePaths: [env.wsA], transcriptPath: big, terminationReason: 'NO_TOOL_CALL' },
+      6_000,
+    );
+    assert.equal(nudge.decision, 'continue');
+
+    // With a hand-off ready, a subagent's SessionStart does not use it up; a real new chat gets it.
+    writeHandoff(env, 'orchestrator-handoff-20261223-0901.md', 7_000);
+    hook(env, { hookEventName: 'Stop', conversationId: 'conv-1', workspacePaths: [env.wsA], terminationReason: 'NO_TOOL_CALL' }, 8_000);
+    assert.equal(hrOf(env).phase, 'ready');
+    assert.deepEqual(hook(env, { hookEventName: 'SessionStart', conversationId: 'sub-1', workspacePaths: [env.wsA] }, 9_000), {});
+    assert.equal(hrOf(env).phase, 'ready');
+    const successor = hook(env, { hookEventName: 'SessionStart', conversationId: 'conv-2', workspacePaths: [env.wsA] }, 10_000);
+    assert.match(successor.injectSteps[0].systemMessage.systemMessage, /^\[HR\] Successor start/);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('re-arming in the conversation that wrote the hand-off fires again after growth, without waiting for a drop', () => {
+  const env = makeTempEnv();
+  try {
+    const at62 = writeTranscript(env, 't62.jsonl', 6_200);
+    const at80 = writeTranscript(env, 't80.jsonl', 8_000);
+    const stop = (file, at) =>
+      hook(
+        env,
+        { hookEventName: 'Stop', conversationId: 'conv-1', workspacePaths: [env.wsA], transcriptPath: file, terminationReason: 'NO_TOOL_CALL' },
+        at,
+      );
+    hook(env, { hookEventName: 'SessionStart', conversationId: 'conv-1', workspacePaths: [env.wsA] }, 1_000);
+    armWatch({ dataDir: env.dataDir, workspaceRoot: env.wsA, windowTokens: 10_000, now: 2_000 });
+    const runFolder = hrOf(env).runFolder;
+    assert.equal(stop(at62, 3_000).decision, 'continue');
+    writeHandoff(env, 'orchestrator-handoff-20261223-0902.md', 4_000);
+    stop(at62, 5_000);
+    assert.equal(hrOf(env).phase, 'ready');
+
+    // /hr-resume in the same conversation re-arms with the same folder.
+    armWatch({ dataDir: env.dataDir, workspaceRoot: env.wsA, runFolder, windowTokens: 10_000, now: 6_000 });
+    assert.equal(hrOf(env).phase, 'armed');
+    assert.equal(hrOf(env).waitsForDrop, undefined);
+    assert.equal(hrOf(env).nudgeAbovePercent, 72);
+    assert.deepEqual(stop(at62, 7_000), {}, 'no nudge straight after the resume');
+    assert.equal(stop(at80, 8_000).decision, 'continue', 'nudges once the context has grown');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('the gauge keeps the last reported figure, reads file:// paths, and marks a size guess as one', () => {
+  const env = makeTempEnv();
+  try {
+    const dir = path.join(env.base, 'My Project');
+    fs.mkdirSync(dir);
+    const file = path.join(dir, 'transcript.jsonl');
+    fs.writeFileSync(file, `${JSON.stringify({ usage: { promptTokenCount: 90_000 } })}\n`, 'utf8');
+    const url = `file://${file.replace(/ /g, '%20')}`;
+    const first = estimateContextGauge({ transcriptPath: url, windowTokens: 1_000_000 });
+    assert.equal(first.tokens, 90_000);
+    assert.equal(first.reported, true);
+
+    // One tool result longer than the whole tail leaves no usage line to read.
+    fs.appendFileSync(file, `${JSON.stringify({ toolResult: 'x'.repeat(1_200_000) })}\n`, 'utf8');
+    const held = estimateContextGauge({ transcriptPath: url, windowTokens: 1_000_000, previous: first });
+    assert.equal(held.tokens, 90_000);
+    assert.equal(held.percent, 9);
+
+    // A usage line beyond the first 64 KiB of the tail is still found.
+    const far = path.join(env.base, 'far.jsonl');
+    fs.writeFileSync(
+      far,
+      `${JSON.stringify({ usage: { promptTokenCount: 5_000 } })}\n${JSON.stringify({ toolResult: 'y'.repeat(100_000) })}\n`,
+      'utf8',
+    );
+    assert.equal(estimateContextGauge({ transcriptPath: far, windowTokens: 10_000 }).tokens, 5_000);
+
+    // With no figure ever reported the size is all there is, and it says so.
+    const guessed = estimateContextGauge({ transcriptPath: url, windowTokens: 1_000_000 });
+    assert.equal(guessed.estimated, true);
+    assert.equal(guessed.reported, undefined);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('a tool call reaches the bucket the hooks use, and a call that names no workspace does not move the default', () => {
+  const env = makeTempEnv();
+  try {
+    // The workspace is a folder inside the repository; the model names the repository root.
+    const inner = path.join(env.wsA, 'packages', 'app');
+    fs.mkdirSync(inner, { recursive: true });
+    hook(env, { hookEventName: 'SessionStart', conversationId: 'conv-1', workspacePaths: [inner] }, 1_000);
+    fs.mkdirSync(path.join(env.wsA, '.runs', 'fleet'), { recursive: true });
+    armWatch({ dataDir: env.dataDir, runFolder: path.join(env.wsA, '.runs', 'fleet'), windowTokens: 10_000, now: 2_000 });
+    const transcript = writeTranscript(env, 't.jsonl', 9_000);
+    const stop = hook(
+      env,
+      { hookEventName: 'Stop', conversationId: 'conv-1', workspacePaths: [inner], transcriptPath: transcript, terminationReason: 'NO_TOOL_CALL' },
+      3_000,
+    );
+    assert.equal(stop.decision, 'continue', 'the hook reads the watch the tool armed');
+
+    // A hook in workspace B moves the default; the panel, which pinned A, still reads and changes A.
+    hook(env, { hookEventName: 'SessionStart', conversationId: 'conv-b', workspacePaths: [env.wsB] }, 4_000);
+    armWatch({ dataDir: env.dataDir, workspaceRoot: env.wsB, now: 4_500 });
+    const stateFile = path.join(env.dataDir, 'state.json');
+    const before = fs.readFileSync(stateFile, 'utf8');
+    const polled = executeMcpTool('agents', { workspaceRoot: inner }, { dataDir: env.dataDir, now: 5_000 });
+    assert.equal(polled.structuredContent.hr.phase, 'nudged');
+    assert.equal(fs.readFileSync(stateFile, 'utf8'), before, 'a poll that changes nothing writes nothing');
+    executeMcpTool('hr_off', { workspaceRoot: inner }, { dataDir: env.dataDir, now: 6_000 });
+    assert.equal(hrOf(env, env.wsB).phase, 'armed');
+    assert.equal(hrOf(env, inner).phase, 'off');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('an unusable workspaceRoot is refused before any folder is made', () => {
+  const env = makeTempEnv();
+  const cwd = process.cwd();
+  try {
+    process.chdir(env.base);
+    for (const tool of ['hr_watch', 'hr_handoff', 'hr_off', 'agents', 'hr_status']) {
+      const reply = executeMcpTool(tool, { workspaceRoot: '.' }, { dataDir: env.dataDir, now: 1_000 });
+      assert.equal(reply.isError, true, tool);
+      assert.match(reply.content[0].text, /workspaceRoot must be an absolute path/);
+    }
+    assert.match(armWatch({ dataDir: env.dataDir, workspaceRoot: '.' }), /workspaceRoot must be an absolute path/);
+    assert.equal(fs.existsSync(path.join(env.base, '.runs')), false);
+    assert.equal(fs.existsSync(path.join(env.dataDir, 'state.json')), false);
+  } finally {
+    process.chdir(cwd);
+    env.cleanup();
+  }
+});
+
+test('the roster records what happened: failures, id-less spawns, swarm scope, and finished work', () => {
+  const env = makeTempEnv();
+  try {
+    const base = { conversationId: 'conv-1', workspacePaths: [env.wsA] };
+    const pre = (toolCall, at) => hook(env, { ...base, hookEventName: 'PreToolUse', toolCall }, at);
+    const post = (toolCall, at, extra = {}) => hook(env, { ...base, hookEventName: 'PostToolUse', toolCall, ...extra }, at);
+    hook(env, { ...base, hookEventName: 'SessionStart' }, 500);
+
+    // A spawn whose tool call carries no id still resolves to the real conversation.
+    const spawn = { name: 'invoke_subagent', args: { Subagents: [{ Role: 'planner-42', Prompt: 'plan' }] } };
+    pre(spawn, 1_000);
+    post(spawn, 1_100, { result: '{"conversationId":"sub-1"}' });
+    assert.deepEqual(Object.keys(agentsOf(env)), ['sub-1']);
+    assert.equal(agentsOf(env)['sub-1'].status, 'running');
+    assert.deepEqual(getWorkspaceSnapshot(env.dataDir, { workspaceRoot: env.wsA }).bucket.pendingSpawns, {});
+
+    // A refused kill stops nothing; a failed send leaves the agent as it was.
+    post({ id: 'k1', name: 'manage_subagents', args: { Action: 'kill', ConversationIds: ['sub-1'] } }, 2_000, { error: 'refused' });
+    assert.equal(agentsOf(env)['sub-1'].status, 'running');
+    const send = { id: 's1', name: 'send_message', args: { Recipient: 'sub-1' } };
+    pre(send, 2_100);
+    post(send, 2_200, { error: 'transient' });
+    assert.equal(agentsOf(env)['sub-1'].status, 'running');
+    assert.equal(agentsOf(env)['sub-1'].activity, 'working');
+    assert.equal(agentsOf(env)['sub-1'].beforeMessage, undefined);
+
+    // A swarm kill or model change touches that swarm only, not a subagent with a like name.
+    const add = { id: 'w1', name: 'swarm', args: { action: 'add', name: 'planner', n: 2, model: 'pro' } };
+    pre(add, 3_000);
+    post(add, 3_100);
+    post({ id: 'w2', name: 'swarm', args: { action: 'model', name: 'all', model: 'flash' } }, 3_200);
+    assert.equal(agentsOf(env)['swarm:planner-1'].model, 'flash');
+    assert.notEqual(agentsOf(env)['sub-1'].model, 'flash');
+    post({ id: 'w3', name: 'swarm', args: { action: 'kill', name: 'planner' } }, 3_300);
+    assert.equal(agentsOf(env)['swarm:planner-2'].status, 'killed');
+    assert.equal(agentsOf(env)['sub-1'].status, 'running');
+
+    // A failed swarm add leaves no rows drawn as running.
+    const badAdd = { id: 'w4', name: 'swarm', args: { action: 'add', name: 'builder' } };
+    pre(badAdd, 3_400);
+    post(badAdd, 3_500, { error: 'no capacity' });
+    assert.equal(agentsOf(env)['swarm:builder'].status, 'failed');
+
+    // Fully idle: the subagent has finished.
+    hook(env, { ...base, hookEventName: 'Stop', terminationReason: 'NO_TOOL_CALL', fullyIdle: true }, 4_000);
+    assert.equal(agentsOf(env)['sub-1'].status, 'completed');
+    assert.equal(agentsOf(env)['sub-1'].endedAt, 4_000);
+
+    // A new conversation starts with a clean roster.
+    hook(env, { hookEventName: 'SessionStart', conversationId: 'conv-2', workspacePaths: [env.wsA] }, 5_000);
+    assert.deepEqual(agentsOf(env), {});
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('state.json survives writers in separate processes, and a throwing request still gets a reply', async () => {
+  const env = makeTempEnv();
+  try {
+    // Eight hook processes each add one agent row at the same moment; none may be lost.
+    const hookScript = path.join(ROOT, 'antigravity', 'hooks.mjs');
+    const runs = Array.from({ length: 8 }, (_, i) =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [hookScript, '--data-dir', env.dataDir], { stdio: ['pipe', 'ignore', 'inherit'] });
+        child.on('error', reject);
+        child.on('close', resolve);
+        child.stdin.end(
+          JSON.stringify({
+            hookEventName: 'PreToolUse',
+            conversationId: 'conv-1',
+            workspacePaths: [env.wsA],
+            toolCall: { id: `c${i}`, name: 'swarm', args: { action: 'add', name: `w${i}` } },
+          }),
+        );
+      }),
+    );
+    await Promise.all(runs);
+    assert.equal(Object.keys(agentsOf(env)).length, 8);
+    assert.equal(fs.existsSync(path.join(env.dataDir, 'state.lock')), false);
+
+    // A data folder that cannot be written makes the tool throw; the client still hears back.
+    const blocked = path.join(env.base, 'blocked');
+    fs.writeFileSync(blocked, 'a file where the data folder should be', 'utf8');
+    const reply = handleJsonRpcMessage(
+      { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'hr_watch', arguments: { workspaceRoot: env.wsA } } },
+      { dataDir: blocked },
+    );
+    assert.equal(reply.id, 7);
+    assert.equal(reply.result.isError, true);
+    assert.match(reply.result.content[0].text, /^HR: hr_watch failed: /);
   } finally {
     env.cleanup();
   }

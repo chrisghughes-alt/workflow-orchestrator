@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export const HR_THRESHOLD = 50;
 export const HR_STALE_MS = 5 * 60_000;
@@ -8,6 +9,11 @@ export const SILENT_MS = 10 * 60_000;
 export const MAX_ROWS = 40;
 export const MAX_PATH_CHARS = 1024;
 export const DONE_STATUSES = new Set(['completed', 'failed', 'killed', 'errored', 'canceled', 'cancelled']);
+export const ACTIVE_STATUSES = new Set(['running', 'pending', 'waiting']);
+const LOCK_WAIT_MS = 3000;
+const LOCK_STALE_MS = 15_000;
+const TAIL_BYTES = 65_536;
+const WIDE_TAIL_BYTES = 1_048_576;
 
 export const HANDOFF_SECTIONS =
   'The handoff ends with two sections: "Phases run so far" (one line per distinct phase: what was done, ' +
@@ -140,7 +146,27 @@ export function resumeText(handoffPath, state) {
   );
 }
 
-export function resolveDataDir(explicitDir) {
+export function parseCliDataDir(argv = process.argv.slice(2)) {
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === '--data-dir' && typeof argv[i + 1] === 'string') {
+      return argv[i + 1];
+    }
+    if (argv[i].startsWith('--data-dir=')) {
+      return argv[i].slice('--data-dir='.length);
+    }
+  }
+  return undefined;
+}
+
+export function defaultDataDir() {
+  return path.join(os.homedir(), '.gemini', 'antigravity', 'plugin-data', 'workflow-orchestrator');
+}
+
+function dataDirPointer() {
+  return path.join(defaultDataDir(), 'data-dir');
+}
+
+function namedDataDir(explicitDir) {
   const candidates = [
     explicitDir,
     process.env.WORKFLOW_ORCHESTRATOR_DATA_DIR,
@@ -154,7 +180,39 @@ export function resolveDataDir(explicitDir) {
       }
     }
   }
-  return path.join(os.homedir(), '.gemini', 'antigravity', 'plugin-data', 'workflow-orchestrator');
+  return undefined;
+}
+
+/**
+ * The folder that holds `state.json`. A hook is a separate process from the MCP server and the host
+ * may hand the two a different folder, or hand the hook none; so the server records its folder
+ * (`publishDataDir`) and a process that was given none follows that record.
+ */
+export function resolveDataDir(explicitDir) {
+  const named = namedDataDir(explicitDir);
+  if (named) return named;
+  try {
+    const pointed = fs.readFileSync(dataDirPointer(), 'utf8').trim();
+    if (pointed && path.isAbsolute(pointed) && fs.existsSync(pointed)) return pointed;
+  } catch {
+    // No record: the default folder is the shared one.
+  }
+  return defaultDataDir();
+}
+
+/** Called once by the MCP server at start, with the folder it resolved. Never throws. */
+export function publishDataDir(dir) {
+  try {
+    const pointer = dataDirPointer();
+    if (path.resolve(dir) === defaultDataDir()) {
+      fs.rmSync(pointer, { force: true });
+      return;
+    }
+    fs.mkdirSync(path.dirname(pointer), { recursive: true });
+    fs.writeFileSync(pointer, `${path.resolve(dir)}\n`, 'utf8');
+  } catch {
+    // The record is a convenience; without it hooks fall back to their own resolution.
+  }
 }
 
 export function normalizeWorkspaceKey(dirPath) {
@@ -166,7 +224,15 @@ export function normalizeWorkspaceKey(dirPath) {
     const normalized = trimmed.replace(/[\\/]+$/, '');
     return normalized[0].toLowerCase() + normalized.slice(1).replace(/\//g, '\\');
   }
-  return path.resolve(trimmed).replace(/\/+$/, '') || '/';
+  const resolved = path.resolve(trimmed);
+  let real = resolved;
+  try {
+    // A symlinked or differently-cased path must land in the same bucket as the real one.
+    real = fs.realpathSync.native(resolved);
+  } catch {
+    // The folder may not exist (tests, a workspace on another host); keep the resolved path.
+  }
+  return real.replace(/\/+$/, '') || '/';
 }
 
 function findGitRoot(startDir) {
@@ -274,27 +340,114 @@ export function writeStore(dataDir, store) {
   fs.renameSync(tmp, file);
 }
 
-export function mutateWorkspace(dataDir, workspaceHint, mutator) {
-  const store = readStore(dataDir);
-  const wsRoot = resolveWorkspaceRoot({ ...workspaceHint, store });
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Runs `fn` while holding `state.lock`, so the read-modify-write of one process cannot overwrite
+ * another's. Hooks are separate processes and the side panel polls, so writers do overlap. A lock
+ * left by a dead process is taken over after LOCK_STALE_MS; a lock that cannot be had in
+ * LOCK_WAIT_MS is skipped, because a hook that hangs is worse than a rare lost update.
+ */
+function withStoreLock(dataDir, fn) {
+  const dir = resolveDataDir(dataDir);
+  const lock = path.join(dir, 'state.lock');
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  let isHeld = false;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    for (;;) {
+      try {
+        fs.mkdirSync(lock);
+        isHeld = true;
+        break;
+      } catch (error) {
+        if (error?.code !== 'EEXIST') break;
+      }
+      try {
+        if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) {
+          fs.rmdirSync(lock);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() > deadline) break;
+      sleepSync(15);
+    }
+  } catch {
+    // An unusable folder fails in the write below, where the caller sees it.
+  }
+  try {
+    return fn();
+  } finally {
+    if (isHeld) {
+      try {
+        fs.rmdirSync(lock);
+      } catch {
+        // Already taken over as stale.
+      }
+    }
+  }
+}
+
+function isInside(parentKey, childKey) {
+  const sep = parentKey.includes('\\') ? '\\' : '/';
+  const base = parentKey.endsWith(sep) ? parentKey : `${parentKey}${sep}`;
+  return childKey.startsWith(base);
+}
+
+/**
+ * Which bucket a call means. A hook names the workspace the host gave it. A tool call names a root
+ * the model chose, or one guessed from the run folder, and that can be the repository root when the
+ * workspace is a folder inside it (or the reverse); so a tool call with no bucket of its own that the
+ * hooks have written uses the related bucket the hooks did write. Otherwise a watch would be armed
+ * where no hook ever reads it.
+ */
+function locateBucket(store, hint = {}) {
+  const wsRoot = resolveWorkspaceRoot({ ...hint, store });
   const key = normalizeWorkspaceKey(wsRoot);
-  const bucket = store.workspaces[key] ?? defaultWorkspaceBucket(wsRoot);
-  if (!bucket.workspaceRoot) bucket.workspaceRoot = wsRoot;
-  if (!bucket.hr) bucket.hr = defaultHrState();
-  if (!bucket.gauge) bucket.gauge = { window: 200_000 };
-  if (!bucket.agents) bucket.agents = {};
-  if (!bucket.pendingSpawns) bucket.pendingSpawns = {};
-  store.lastWorkspaceRoot = wsRoot;
-  const result = mutator(bucket, wsRoot, store);
-  store.workspaces[key] = bucket;
-  writeStore(dataDir, store);
-  return { result, bucket, workspaceRoot: wsRoot, store };
+  if (hint.fromHook || store.workspaces[key]?.activeConversationId) return { wsRoot, key };
+  const related = Object.entries(store.workspaces)
+    .filter(
+      ([otherKey, bucket]) =>
+        bucket?.activeConversationId &&
+        otherKey !== key &&
+        otherKey.length > 1 &&
+        key.length > 1 &&
+        (isInside(otherKey, key) || isInside(key, otherKey)),
+    )
+    .sort((a, b) => (b[1].updatedAt ?? 0) - (a[1].updatedAt ?? 0))[0];
+  if (related) return { wsRoot: related[1].workspaceRoot || wsRoot, key: related[0] };
+  return { wsRoot, key };
+}
+
+export function mutateWorkspace(dataDir, workspaceHint, mutator) {
+  return withStoreLock(dataDir, () => {
+    const store = readStore(dataDir);
+    const before = JSON.stringify(store);
+    const { wsRoot, key } = locateBucket(store, workspaceHint);
+    const bucket = store.workspaces[key] ?? defaultWorkspaceBucket(wsRoot);
+    if (!bucket.workspaceRoot) bucket.workspaceRoot = wsRoot;
+    if (!bucket.hr) bucket.hr = defaultHrState();
+    if (!bucket.gauge) bucket.gauge = { window: 200_000 };
+    if (!bucket.agents) bucket.agents = {};
+    if (!bucket.pendingSpawns) bucket.pendingSpawns = {};
+    // Only a hook moves the default workspace: the host tells a hook where it runs. A tool call or
+    // a panel poll must not, or one open workspace's panel would start showing another's.
+    if (workspaceHint?.fromHook || !store.lastWorkspaceRoot) store.lastWorkspaceRoot = wsRoot;
+    const result = mutator(bucket, wsRoot, store);
+    store.workspaces[key] = bucket;
+    // A read that changed nothing writes nothing, so a poll cannot put back an older copy.
+    if (JSON.stringify(store) !== before) writeStore(dataDir, store);
+    return { result, bucket, workspaceRoot: wsRoot, store };
+  });
 }
 
 export function getWorkspaceSnapshot(dataDir, workspaceHint = {}) {
   const store = readStore(dataDir);
-  const wsRoot = resolveWorkspaceRoot({ ...workspaceHint, store });
-  const key = normalizeWorkspaceKey(wsRoot);
+  const { wsRoot, key } = locateBucket(store, workspaceHint);
   const bucket = store.workspaces[key] ?? defaultWorkspaceBucket(wsRoot);
   return { bucket, workspaceRoot: wsRoot, store };
 }
@@ -387,7 +540,14 @@ export function armWatch({
     return unsafePathText('workflowDoc');
   }
 
+  if (typeof workspaceRoot === 'string' && workspaceRoot.trim() !== '' && !isSafePath(workspaceRoot.trim())) {
+    return unsafePathText('workspaceRoot');
+  }
+
   let folder = typeof runFolder === 'string' ? runFolder.trim() : '';
+  // Checked before anything is made on disk or stored: a relative folder resolves against the
+  // server's own working directory, which is nobody's run folder.
+  if (folder !== '' && !isSafePath(folder)) return unsafePathText('runFolder');
   const snap = getWorkspaceSnapshot(dataDir, { workspaceRoot, runFolder: folder });
   const wsRoot = snap.workspaceRoot;
   const current = snap.bucket.hr ?? defaultHrState();
@@ -437,6 +597,9 @@ export function armWatch({
 
   const { result } = mutateWorkspace(dataDir, { workspaceRoot: targetWs }, (bucket) => {
     const cur = bucket.hr ?? defaultHrState();
+    const armer = conversationId ?? bucket.activeConversationId;
+    const isSameConversation =
+      cur.phase === 'ready' && Boolean(armer) && armer === cur.sourceConversationId;
     const isWatching = cur.phase === 'armed' || cur.phase === 'nudged';
     const isSameThreshold = threshold === undefined || threshold === cur.threshold;
     const isSameDoc = doc === undefined || doc === cur.workflowDoc;
@@ -451,10 +614,14 @@ export function armWatch({
       threshold: isThreshold(threshold) ? threshold : HR_THRESHOLD,
       ...(doc === undefined ? {} : { workflowDoc: doc }),
       ...(windowTokens === undefined ? {} : { windowTokens }),
-      ...(cur.phase === 'ready' ? { waitsForDrop: true } : {}),
-      ...(conversationId || bucket.activeConversationId
-        ? { sourceConversationId: conversationId ?? bucket.activeConversationId }
+      // A successor conversation starts small, so the watch waits for the gauge to fall first. The
+      // conversation that wrote the hand-off never shrinks: there the watch asks again once the
+      // context has grown a further ten points, instead of waiting for a drop that cannot come.
+      ...(cur.phase === 'ready' && !isSameConversation ? { waitsForDrop: true } : {}),
+      ...(isSameConversation && typeof bucket.gauge?.percent === 'number'
+        ? { nudgeAbovePercent: Math.min(95, Math.round(bucket.gauge.percent) + 10) }
         : {}),
+      ...(armer ? { sourceConversationId: armer } : {}),
     };
     bucket.hr = stored;
     if (windowTokens !== undefined) {
@@ -482,6 +649,9 @@ export function disarmWatch({ dataDir, workspaceRoot, now = Date.now() }) {
 }
 
 export function requestHandoffNow({ dataDir, workspaceRoot, conversationId, now = Date.now() }) {
+  if (typeof workspaceRoot === 'string' && workspaceRoot.trim() !== '' && !isSafePath(workspaceRoot.trim())) {
+    return { status: 'error', message: unsafePathText('workspaceRoot'), hr: defaultHrState() };
+  }
   let snap = getWorkspaceSnapshot(dataDir, { workspaceRoot });
   const wsRoot = snap.workspaceRoot;
   if (!isOn(snap.bucket.hr)) {
@@ -497,8 +667,22 @@ export function requestHandoffNow({ dataDir, workspaceRoot, conversationId, now 
     if (cur.phase === 'nudged') {
       cur = seeHandoffSync(cur);
     }
+    // The tool reply carries the nudge text, so the watch is `nudged` from here: the file written in
+    // this same turn is then seen by `hr_status`, PostToolUse and Stop. Left `armed`, Stop would ask
+    // again with a later `nudgedAt` and the file already written would never count.
+    const asked = (state) => ({
+      ...state,
+      phase: 'nudged',
+      nudgedAt: state.phase === 'nudged' && typeof state.nudgedAt === 'number' ? state.nudgedAt : now,
+      handsOffNow: undefined,
+      handoffPath: undefined,
+      nudgeAbovePercent: undefined,
+      ...(conversationId || b.activeConversationId
+        ? { sourceConversationId: conversationId ?? b.activeConversationId }
+        : {}),
+    });
     if (cur.phase === 'ready' && isStaleHandoff(cur, now)) {
-      b.hr = askFresh(cur);
+      b.hr = asked(askFresh(cur));
       b.updatedAt = now;
       return {
         status: 'requested_stale',
@@ -515,14 +699,7 @@ export function requestHandoffNow({ dataDir, workspaceRoot, conversationId, now 
         message: `HR: handoff ready at ${cur.handoffPath}; start a new conversation in this workspace to auto-resume (or run /hr-resume).`,
       };
     }
-    b.hr = {
-      ...cur,
-      phase: 'armed',
-      handsOffNow: true,
-      ...(conversationId || b.activeConversationId
-        ? { sourceConversationId: conversationId ?? b.activeConversationId }
-        : {}),
-    };
+    b.hr = asked(cur);
     b.updatedAt = now;
     return {
       status: 'requested',
@@ -555,7 +732,7 @@ export function windowForModel(modelName, overrideWindow) {
 
 function extractTokensFromTranscriptTail(content) {
   const lines = content.trim().split('\n');
-  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 30); i -= 1) {
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i].trim();
     if (!line) continue;
     try {
@@ -582,37 +759,73 @@ function extractTokensFromTranscriptTail(content) {
   return undefined;
 }
 
-export function estimateContextGauge({ transcriptPath, modelName, windowTokens }) {
+function reportedTokensInTail(file, size, bytes) {
+  const length = Math.min(size, bytes);
+  if (length <= 0) return undefined;
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(length);
+    fs.readSync(fd, buf, 0, length, size - length);
+    let text = buf.toString('utf8');
+    // A tail that starts mid-file starts mid-line; that first piece is not a line.
+    if (length < size) text = text.slice(text.indexOf('\n') + 1);
+    return extractTokensFromTranscriptTail(text);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** A transcript path as a file path: the host may give a `file://` URL (escapes, Windows drives). */
+export function transcriptFilePath(transcriptPath) {
+  if (!transcriptPath.startsWith('file://')) return transcriptPath;
+  try {
+    return fileURLToPath(transcriptPath);
+  } catch {
+    try {
+      return decodeURIComponent(new URL(transcriptPath).pathname);
+    } catch {
+      return transcriptPath;
+    }
+  }
+}
+
+/**
+ * The context gauge for one transcript. `previous` is the gauge stored before this read. The token
+ * count the transcript reports is the figure; when a read finds none (one long line fills the tail)
+ * the last reported figure for the same transcript is kept. The file's size is used only when no
+ * figure was ever reported, and is marked `estimated`: it counts the whole history and the JSON
+ * around it, so it runs far above the real context.
+ */
+export function estimateContextGauge({ transcriptPath, modelName, windowTokens, previous }) {
   const win = windowForModel(modelName, windowTokens);
   if (!transcriptPath || typeof transcriptPath !== 'string') {
     return { window: win };
   }
   try {
-    let resolvedPath = transcriptPath;
-    if (resolvedPath.startsWith('file://')) {
-      resolvedPath = new URL(resolvedPath).pathname;
-    }
+    const resolvedPath = transcriptFilePath(transcriptPath);
     if (!fs.existsSync(resolvedPath)) return { window: win };
     const stat = fs.statSync(resolvedPath);
     if (!stat.isFile()) return { window: win };
 
-    // Read up to the last 64 KiB to check for exact usage metadata before byte fallback.
-    const tailBytes = Math.min(stat.size, 65_536);
-    let reportedTokens;
-    if (tailBytes > 0) {
-      const fd = fs.openSync(resolvedPath, 'r');
-      try {
-        const buf = Buffer.alloc(tailBytes);
-        fs.readSync(fd, buf, 0, tailBytes, stat.size - tailBytes);
-        reportedTokens = extractTokensFromTranscriptTail(buf.toString('utf8'));
-      } finally {
-        fs.closeSync(fd);
-      }
+    let tokens = reportedTokensInTail(resolvedPath, stat.size, TAIL_BYTES);
+    if (tokens === undefined && stat.size > TAIL_BYTES) {
+      tokens = reportedTokensInTail(resolvedPath, stat.size, WIDE_TAIL_BYTES);
     }
-
-    const tokens = reportedTokens ?? Math.max(1, Math.round(stat.size / 4));
-    const percent = Math.min(100, (tokens / win) * 100);
-    return { window: win, tokens, percent };
+    const percentOf = (count) => Math.min(100, (count / win) * 100);
+    if (tokens !== undefined) {
+      return { window: win, tokens, percent: percentOf(tokens), transcriptPath: resolvedPath, reported: true };
+    }
+    if (previous?.reported === true && previous.transcriptPath === resolvedPath && typeof previous.tokens === 'number') {
+      return {
+        window: win,
+        tokens: previous.tokens,
+        percent: percentOf(previous.tokens),
+        transcriptPath: resolvedPath,
+        reported: true,
+      };
+    }
+    const guessed = Math.max(1, Math.round(stat.size / 4));
+    return { window: win, tokens: guessed, percent: percentOf(guessed), transcriptPath: resolvedPath, estimated: true };
   } catch {
     return { window: win };
   }
@@ -644,9 +857,9 @@ export function labelOf(row) {
 
 export function orderedAgents(map = {}) {
   return Object.values(map).sort((a, b) => {
-    const aDone = DONE_STATUSES.has(a.status) ? 1 : 0;
-    const bDone = DONE_STATUSES.has(b.status) ? 1 : 0;
-    return aDone - bDone || b.startedAt - a.startedAt;
+    // Working rows first, then idle ones, then finished ones: the row cap drops from the end.
+    const rank = (row) => (ACTIVE_STATUSES.has(row.status) ? 0 : DONE_STATUSES.has(row.status) ? 2 : 1);
+    return rank(a) - rank(b) || b.startedAt - a.startedAt;
   });
 }
 
