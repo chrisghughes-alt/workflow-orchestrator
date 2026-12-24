@@ -21,8 +21,10 @@ A dual-compatible **Google Antigravity** and **Claude Code** plugin for `workflo
   marketplace manifests.
 - `skills/workflow-start/SKILL.md` — shared pipeline engine loaded by both Antigravity and Claude Code.
 - `antigravity/skills/*` — Antigravity-only slash-command skills (`workflow-capture`, `hr-watch`,
-  `hr-handoff`, `hr-off`, `hr-resume`, `agent-sidebar`), loaded via `"skills": ["./antigravity/skills"]`
-  in `.antigravity-plugin/plugin.json` so Claude Code never registers duplicate commands.
+  `hr-handoff`, `hr-off`, `hr-resume`, `agent-sidebar`), loaded via
+  `"skills": ["./skills", "./antigravity/skills"]` in `.antigravity-plugin/plugin.json` so Antigravity
+  discovers both `workflow-start` and the Antigravity command skills while Claude Code never registers
+  duplicate commands.
 - `mcp_config.json` and `hooks.json` (repo root) — Antigravity stdio MCP server and lifecycle hooks
   config (ignored by Claude Code, which reads `hooks/hooks.json`).
 - `antigravity/state.mjs`, `antigravity/hooks.mjs`, `antigravity/mcp-server.mjs`,
